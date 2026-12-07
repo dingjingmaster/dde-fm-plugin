@@ -3,6 +3,7 @@
 //
 
 #include "plugins.h"
+#include "andsec/document-watermark-menu-dfm.h"
 
 #include <cstring>
 #include <dfm-extension/dfm-extension.h>
@@ -21,17 +22,6 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
-#include "ipc.h"
-#include "defines.h"
-
-
-#define SAFE_FS_LOCK_DEVICE_TYPE                0x8812
-#define MISC_DEV                                "/dev/safe_fs"
-
-// 控制相关
-#define SAFE_IOCTL_CTRL_PRIV_DEC                _IOR(SAFE_FS_LOCK_DEVICE_TYPE, 0x4, long)   // 是否允许特权解密
-#define SAFE_IOCTL_CTRL_MANUAL_ENC              _IOR(SAFE_FS_LOCK_DEVICE_TYPE, 0x5, long)   // 是否允许手动加密
-
 typedef struct
 {
     const char*      src;
@@ -44,62 +34,6 @@ static const char*  andsec_translate            (const char* str);
 static void         andsec_files_execute_cmd    (const std::list<std::string> files, bool enc);
 
 #define STR_FREE(x) do { if (x) { free (x); x = NULL; } } while (0)
-
-static inline long do_ioctl(unsigned long cmd, void* param)
-{
-    int fd = syscall(__NR_openat, -1, MISC_DEV, O_RDWR);
-    if (fd < 0) {
-        // syslog(LOG_ERR, "do_ioctl open error!");
-        return -1;
-    }
-
-    if (syscall(__NR_ioctl, fd, cmd, param) < 0) {
-        syscall(__NR_close, fd);
-        // syslog(LOG_ERR, "do_ioctl %lx ioctl error!", cmd);
-        return -1;
-    }
-
-    syscall(__NR_close, fd);
-
-    return 0;
-}
-
-
-bool andsec_ioctl_priv_dec_enabled (void)
-{
-    long ret = 0;
-
-    if (do_ioctl(SAFE_IOCTL_CTRL_PRIV_DEC, &ret) < 0) {
-        ret = 0;
-    }
-
-    return (ret == 1);
-}
-
-bool andsec_ioctl_manual_enc_enabled (void)
-{
-    long ret = 0;
-
-    if (do_ioctl(SAFE_IOCTL_CTRL_MANUAL_ENC, &ret) < 0) {
-        ret = 0;
-    }
-
-    return (1 == ret);
-}
-
-static bool get_mouse_manual_encrypt()
-{
-    int res = (andsec_ioctl_manual_enc_enabled() ? 0 : -1);
-
-    return (0 == res);
-}
-
-static bool get_priv_decrypt_enabled()
-{
-    int res = (andsec_ioctl_priv_dec_enabled() ? 0 : -1);
-
-    return (0 == res);
-}
 
 static void send_data_to_daemon(IpcServerType type, short isCN, const char* files, unsigned int dataLen)
 {
@@ -272,7 +206,10 @@ static bool check_is_encrypt_file(const char* file)
 static const AndsecLanguage gsChinese[] = {
     { "Andsec", "数据卫士" },
     { "Manual encryption",      "手动加密"},
+    { "Quarantine selected items", "隔离所选项" },
     { "Privileged decryption",  "特权解密"},
+    {ANDSEC_WATERMARK_MENU_REMOVE_LABEL, ANDSEC_WATERMARK_MENU_REMOVE_ZH},
+    {ANDSEC_WATERMARK_MENU_DECRYPT_REMOVE_LABEL, ANDSEC_WATERMARK_MENU_DECRYPT_REMOVE_ZH},
     { "Decryption success",     "解密成功"},
     { "Decryption failed",      "解密失败"},
     { "Encryption success",     "加密成功"},
@@ -354,13 +291,20 @@ bool MenuPlugins::buildNormalMenu(DFMEXT::DFMExtMenu *main,
                      bool onDesktop)
 {
     if (!pathList.empty()) {
-        bool e = get_mouse_manual_encrypt();
-        bool d = get_priv_decrypt_enabled();
+        const auto permissions = andsec_file_menu_permissions();
+        const bool e = (permissions & ANDSEC_FILE_MENU_MANUAL_ENCRYPT) != 0;
+        const bool d = (permissions & ANDSEC_FILE_MENU_PRIVILEGED_DECRYPT) != 0;
+        const auto quarantinePaths = (permissions & ANDSEC_FILE_MENU_QUARANTINE)
+            ? andsec_dde_quarantine_paths(pathList) : std::vector<std::string>{};
+        const auto watermarkPaths = andsec_dde_watermark_paths(pathList);
+        const unsigned int watermarkPermissions = watermarkPaths.empty() ? 0 :
+            ((permissions & ANDSEC_FILE_MENU_REMOVE_WATERMARK) ? ANDSEC_WATERMARK_MENU_REMOVE : 0)
+            | ((permissions & ANDSEC_FILE_MENU_DECRYPT_WATERMARK) ? ANDSEC_WATERMARK_MENU_DECRYPT_REMOVE : 0);
 
-        if (e || d) {
+        if (e || d || watermarkPermissions || !quarantinePaths.empty()) {
             auto rootAction { mProxy->createAction() };
             rootAction->setText(andsec_translate("Andsec"));
-            rootAction->registerHovered([this, pathList, e, d](DFMEXT::DFMExtAction *action) {
+            rootAction->registerHovered([this, pathList, e, d, watermarkPaths, watermarkPermissions, quarantinePaths](DFMEXT::DFMExtAction *action) {
                 if (!action->menu()->actions().empty()) {
                     return;
                 }
@@ -380,6 +324,32 @@ bool MenuPlugins::buildNormalMenu(DFMEXT::DFMExtMenu *main,
                         andsec_files_execute_cmd(pathList, false);
                     });
                     action->menu()->addAction(da);
+                }
+                const struct {
+                    unsigned int operation;
+                    const char *label;
+                } watermarkActions[] = {
+                    {ANDSEC_WATERMARK_MENU_REMOVE, ANDSEC_WATERMARK_MENU_REMOVE_LABEL},
+                    {ANDSEC_WATERMARK_MENU_DECRYPT_REMOVE, ANDSEC_WATERMARK_MENU_DECRYPT_REMOVE_LABEL},
+                };
+                for (const auto &entry : watermarkActions) {
+                    if (watermarkPermissions & entry.operation) {
+                        auto *item = mProxy->createAction();
+                        item->setText(andsec_translate(entry.label));
+                        const unsigned int operation = entry.operation;
+                        item->registerTriggered([operation, watermarkPaths](DFMEXT::DFMExtAction *, bool) {
+                            andsec_dde_watermark_submit(operation, watermarkPaths);
+                        });
+                        action->menu()->addAction(item);
+                    }
+                }
+                if (!quarantinePaths.empty()) {
+                    auto *item = mProxy->createAction();
+                    item->setText(andsec_translate("Quarantine selected items"));
+                    item->registerTriggered([quarantinePaths](DFMEXT::DFMExtAction *, bool) {
+                        andsec_dde_quarantine(quarantinePaths);
+                    });
+                    action->menu()->addAction(item);
                 }
             });
             auto menu { mProxy->createMenu() };
