@@ -4,6 +4,7 @@
 
 #include "plugins.h"
 #include "andsec/document-watermark-menu-dfm.h"
+#include "file-emblem.h"
 
 #include <cstring>
 #include <dfm-extension/dfm-extension.h>
@@ -173,36 +174,6 @@ static int send_data_to_daemon(IpcServerType type, const char* sendData, int sen
     return res;
 }
 
-static int send_data_with_return_int(IpcServerType type, const char* sendData, int sendDataLen)
-{
-    int res = -1;
-
-    char buf[8] = {0};
-
-    if (0 == send_data_to_daemon(type, sendData, sendDataLen, buf, sizeof(buf) - 1)) {
-        res = (int) strtol(buf, NULL, 10);
-    }
-
-    return res;
-}
-
-static bool check_is_encrypt_file(const char* file)
-{
-    DataInfo di;
-
-    di.dataLen = strlen(file);
-    int len = sizeof(DataInfo) + strlen(file) + 1;
-    char* buffer = (char*) malloc (len);
-    memset(buffer, 0, len);
-    memccpy(buffer, &di, 1, sizeof(di));
-    memccpy(buffer + sizeof(di), file, 1, strlen(file));
-
-    const int ret = send_data_with_return_int(IPC_TYPE_TEST_ENCRYPT_FILE_SYNC, buffer, len);
-    STR_FREE(buffer);
-
-    return (1 == ret);
-}
-
 static const AndsecLanguage gsChinese[] = {
     { "Andsec", "数据卫士" },
     { "Manual encryption",      "手动加密"},
@@ -242,22 +213,15 @@ DFMEXT::DFMExtEmblem EmblemIconPlugins::locationEmblemIcons(const std::string &f
         syslog(LOG_ERR, "[IPC] stat error!");
         return emblem;
     }
-    if (fstat.st_mode & S_IFREG) {
-        // syslog(LOG_ERR, "[IPC] find any encrypted file: %s!", filePath.c_str());
-        if (check_is_encrypt_file(filePath.c_str())) {
-            std::vector<DFMEXT::DFMExtEmblemIconLayout> layouts;
-            const std::string iconPath = "/usr/local/andsec/data/andsec_lock.png";
-            DFMEXT::DFMExtEmblemIconLayout iconLayout { DFMEXT::DFMExtEmblemIconLayout::LocationType::BottomRight, iconPath };
-            layouts.push_back(iconLayout);
-            emblem.setEmblem(layouts);
+    if (S_ISREG(fstat.st_mode)) {
+        const char* iconPath = andsec_file_emblem_path (andsec_file_emblem (filePath.c_str()));
+        if (!iconPath) {
+            iconPath = "/usr/local/andsec/data/empty.png";
         }
-        else {
-            std::vector<DFMEXT::DFMExtEmblemIconLayout> layouts;
-            const std::string iconPath = "/usr/local/andsec/data/empty.png";
-            DFMEXT::DFMExtEmblemIconLayout iconLayout { DFMEXT::DFMExtEmblemIconLayout::LocationType::BottomRight, iconPath };
-            layouts.push_back(iconLayout);
-            emblem.setEmblem(layouts);
-        }
+        const DFMEXT::DFMExtEmblemIconLayout layout {
+            DFMEXT::DFMExtEmblemIconLayout::LocationType::BottomRight, iconPath
+        };
+        emblem.setEmblem({layout});
     }
 
 
